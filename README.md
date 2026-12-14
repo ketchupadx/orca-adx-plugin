@@ -26,17 +26,12 @@ A clean, standalone Python plugin for **OrcaSlicer v2.5+** that runs an independ
 
 ## Platform Files (OrcaSlicer Supported OS & Architectures)
 
-All platform files contain the same pure-Python stdlib implementation (`requires-python = ">=3.12"`). Pick either `ad5x_lan_bridge.py` or the file matching your OS & CPU architecture:
+All platform files contain the same pure-Python stdlib implementation (`requires-python = ">=3.12"`). Pick  `ad5x_lan_bridge.py` :
 
 | Target OS & Arch | Filename |
 | --- | --- |
 | Universal / Local | `ad5x_lan_bridge.py` |
-| Windows x86_64 | `ad5x_lan_bridge_win_x86_64.py` |
-| Windows ARM64 | `ad5x_lan_bridge_win_arm64.py` |
-| macOS Apple Silicon (ARM64) | `ad5x_lan_bridge_macos_arm64.py` |
-| macOS Intel (x86_64) | `ad5x_lan_bridge_macos_x86_64.py` |
-| Linux x86_64 | `ad5x_lan_bridge_linux_x86_64.py` |
-| Linux ARM64 | `ad5x_lan_bridge_linux_arm64.py` |
+
 
 ## Installation (OrcaSlicer)
 
