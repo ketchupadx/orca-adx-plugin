@@ -21,11 +21,10 @@ Not affiliated with, endorsed by, or sponsored by Zhejiang Flashforge 3D Technol
 or OrcaSlicer.
 
 Features:
-  - Strictly loopback-only HTTP bridge (`127.0.0.1:8897`, compatible with
-    `tailscale serve --bg 8897` for encrypted remote phone access)
+  - Strictly loopback-only HTTP bridge (`127.0.0.1:8897` local Device UI)
   - Single-Upstream Multi-Client MJPEG Camera Relay (`/api/camera/stream`,
     `/api/camera/snapshot`, `/api/camera/status`) fanning out 1 printer camera
-    slot to OrcaSlicer, multiple browser tabs, and mobile viewers
+    slot to OrcaSlicer and local browser tabs
   - Timed Cancellable Bed Spool Dryer (`/api/dryer`) with idle_timeout keepalives
   - Mobile-Responsive Web View + Touchscreen UI Lock Toggle (`#btn-ui-lock`)
 
@@ -1243,13 +1242,11 @@ _DEVICE_HTML = r"""<!DOCTYPE html>
     }
 
     var origin = window.location.origin || "http://127.0.0.1:8897";
-    var port = window.location.port || "8897";
     var rows = [
       ["Printer Name", d.name || "AD5X"],
       ["Firmware", d.firmwareVersion || "?"],
       ["IP / MAC", (d.ipAddr || "?") + " / " + (d.macAddr || "?")],
       ["Camera Relay Stream", origin + "/api/camera/stream (Snapshot: /api/camera/snapshot)"],
-      ["Tailscale Serve Command", "tailscale serve --bg " + port],
       ["Build Volume / Nozzle", (d.measure || "220X220X220") + " / " + (d.nozzleModel || "0.4mm")],
       ["Door / LED / Ext Fan", (d.doorStatus || "?") + " / " + (d.lightStatus || "?") + " / " + (d.externalFanStatus || "?")],
       ["Free Storage", Number(d.remainingDiskSpace || 0).toFixed(2) + " GB"],
@@ -1884,7 +1881,7 @@ class CameraStreamRelay:
             raise ValueError(f"Camera URL host mismatch: {parts.hostname} != {expected_ip}")
         port = parts.port or 80
         path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        return parts.hostname, int(port), path
+        return expected_ip, int(port), path
 
     def _close_active_conn(self, conn: http.client.HTTPConnection | None = None):
         if conn is None:
@@ -2179,7 +2176,7 @@ class CameraStreamRelay:
                 ip = str(self._get_ip_fn() or "").strip()
                 url = raw_url if raw_url else (f"http://{ip}:8080/?action=stream" if ip else "")
                 try:
-                    host, port, path = self._validate_upstream_url(url)
+                    target_ip, port, path = self._validate_upstream_url(url)
                 except ValueError as exc:
                     with self._lock:
                         self._connected = False
@@ -2191,7 +2188,7 @@ class CameraStreamRelay:
                 conn = None
                 got_frame = False
                 try:
-                    conn = http.client.HTTPConnection(host, port, timeout=self._read_timeout_sec)
+                    conn = http.client.HTTPConnection(target_ip, port, timeout=self._read_timeout_sec)
                     with self._lock:
                         if self._shutdown or self._stopped_by_user or start_gen != self._url_gen:
                             self._close_active_conn(conn)
@@ -2350,14 +2347,11 @@ def create_bridge_server(state: AD5XBridgeState, host: str = "127.0.0.1", port: 
     bind_host = host if host in _LOOPBACK_HOSTS else "127.0.0.1"
 
     class BridgeHandler(http.server.BaseHTTPRequestHandler):
-        def _send_bytes(self, status: int, content_type: str, data: bytes, extra_headers: dict | None = None):
+        def _send_bytes(self, status: int, content_type: str, data: bytes):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
-            if extra_headers:
-                for hk, hv in extra_headers.items():
-                    self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(data)
 
@@ -2384,7 +2378,7 @@ def create_bridge_server(state: AD5XBridgeState, host: str = "127.0.0.1", port: 
             elif route == "/api/camera/snapshot":
                 frame = state.camera.get_snapshot(timeout=3.0)
                 if frame is not None:
-                    self._send_bytes(200, "image/jpeg", frame, {"Access-Control-Allow-Origin": "*"})
+                    self._send_bytes(200, "image/jpeg", frame)
                 else:
                     self._send_json(
                         {"ok": False, "error": state.camera.status().get("last_error") or "No camera frame available"},
@@ -2399,7 +2393,6 @@ def create_bridge_server(state: AD5XBridgeState, host: str = "127.0.0.1", port: 
                     self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
                     self.send_header("Pragma", "no-cache")
                     self.send_header("Connection", "close")
-                    self.send_header("Access-Control-Allow-Origin", "*")
                     self.end_headers()
                     for frame in state.camera.iter_frames(sub_id):
                         part = (
