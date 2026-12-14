@@ -24,6 +24,7 @@ import re
 import socket
 import sys
 import threading
+import time
 import types
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -202,9 +203,15 @@ def test_mock_bridge_e2e(mod):
     try:
         st_code, html = _http_call(bport, "GET", "/")
         assert st_code == 200
-        for tok in ("AD5X LAN Bridge", "UNOFFICIAL", "armConfirm", 'data-ifs-act="0,2"', "setup-banner", "Not affiliated with Zhejiang Flashforge"):
+        for tok in (
+            "AD5X LAN Bridge", "UNOFFICIAL", "armConfirm", 'data-ifs-act="0,2"',
+            "setup-banner", "Not affiliated with Zhejiang Flashforge",
+            'id="dry-preset"', 'id="btn-dry-start"', 'id="btn-ui-lock"',
+            "ui-locked", "setUiLocked", "/api/camera/stream", "@media (max-width: 820px)",
+        ):
             assert tok in html, f"Missing UI token: {tok}"
         assert not re.search(r"\bconfirm\s*\(", html), "Native confirm() must not be present"
+        assert "cimg.src = camUrl" not in html, "Direct printer cameraStreamUrl must not be assigned to <img>"
         assert "t.slotId || 0) + 1" not in html
 
         cfg_upd = json.loads(_http_call(bport, "POST", "/api/config", {"poll_interval_sec": 2.5})[1])
@@ -277,6 +284,305 @@ def test_mock_bridge_e2e(mod):
         mock_http.server_close()
 
 
+def test_bed_dryer_e2e(mod):
+    mock_status = {"status": "ready"}
+    recorded = []
+
+    class MockDryerPrinter(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            recorded.append((self.path, body))
+            if self.path == "/detail":
+                resp = {"code": 0, "message": "Success", "detail": {"name": "AD5X-SIM", "status": mock_status["status"], "rightTemp": 25.0, "platTemp": 65.0}}
+            else:
+                resp = {"code": 0, "message": "Success"}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    mock_srv = mod._ReusableThreadingHTTPServer(("127.0.0.1", 0), MockDryerPrinter)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    state = mod.AD5XBridgeState(
+        {"ip": "127.0.0.1", "http_port": mock_port, "serial": "SNSIM000", "check_code": "12345678"},
+        keepalive_interval_sec=0.10,
+    )
+    bridge = mod.create_bridge_server(state, "127.0.0.1", 0)
+    bport = bridge.server_address[1]
+    threading.Thread(target=bridge.serve_forever, daemon=True).start()
+
+    try:
+        r_start = json.loads(_http_call(bport, "POST", "/api/dryer", {"action": "start", "temp": 65, "duration_sec": 0.35, "preset": "PETG"})[1])
+        assert r_start["ok"] is True and r_start["dryer"]["active"] is True and r_start["dryer"]["target_temp"] == 65
+        assert any(
+            p == "/control" and b.get("payload") == {"cmd": "temperatureCtl_cmd", "args": {"rightNozzle": 0, "platform": 65}}
+            for p, b in recorded
+        )
+        time.sleep(0.55)
+        dr_done = json.loads(_http_call(bport, "GET", "/api/dryer")[1])["dryer"]
+        assert dr_done["active"] is False and dr_done["state"] == "completed" and dr_done["keepalive_count"] >= 1
+        assert any(
+            p == "/control" and b.get("payload") == {"cmd": "temperatureCtl_cmd", "args": {"platform": 0}}
+            for p, b in recorded
+        )
+
+        recorded.clear()
+        r_4h = json.loads(_http_call(bport, "POST", "/api/dryer", {"action": "start", "temp": 80, "hours": 4, "preset": "ABS/ASA"})[1])
+        assert r_4h["ok"] is True and abs(r_4h["dryer"]["duration_sec"] - 14400.0) < 1.0
+        r_ext = json.loads(_http_call(bport, "POST", "/api/dryer", {"action": "extend", "hours": 1})[1])
+        assert r_ext["ok"] is True and r_ext["dryer"]["duration_sec"] >= 17998.0
+        r_can = json.loads(_http_call(bport, "POST", "/api/dryer", {"action": "cancel"})[1])
+        assert r_can["ok"] is True and r_can["dryer"]["active"] is False and r_can["dryer"]["state"] == "cancelled"
+
+        recorded.clear()
+        _http_call(bport, "POST", "/api/dryer", {"action": "start", "temp": 55, "hours": 4, "preset": "TPU"})
+        _http_call(bport, "POST", "/api/control", {"action": "temps", "nozzle": 0, "bed": 0})
+        assert json.loads(_http_call(bport, "GET", "/api/dryer")[1])["dryer"]["active"] is False
+
+        mock_status["status"] = "printing"
+        r_blk = json.loads(_http_call(bport, "POST", "/api/dryer", {"action": "start", "temp": 65, "hours": 4, "preset": "PETG"})[1])
+        assert r_blk["ok"] is False and "printing" in r_blk["message"].lower()
+        print("[PASS] 3. Bed Spool Dryer E2E: start, keepalive, completion bed-off, +1h extend, cancel, Cooldown disarm & print guard")
+    finally:
+        state.dryer.shutdown()
+        state.camera.shutdown()
+        bridge.shutdown()
+        bridge.server_close()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+
+
+def _read_stream_jpegs(host: str, port: int, path: str, stop_ev: threading.Event, out_frames: list, ready_ev: threading.Event, out_hdr: dict):
+    conn = http.client.HTTPConnection(host, port, timeout=5.0)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        out_hdr["status"] = resp.status
+        out_hdr["ctype"] = resp.getheader("Content-Type", "")
+        ready_ev.set()
+        buf = bytearray()
+        marker = b"--ad5xframe"
+        while not stop_ev.is_set():
+            chunk = resp.read1(8192) if hasattr(resp, "read1") else resp.read(2048)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while True:
+                idx = buf.find(marker)
+                if idx == -1:
+                    break
+                if idx > 0:
+                    del buf[:idx]
+                sep = buf.find(b"\r\n\r\n", len(marker))
+                if sep == -1:
+                    break
+                hdr_bytes = bytes(buf[len(marker):sep])
+                cl = None
+                for hline in hdr_bytes.splitlines():
+                    if b":" in hline:
+                        hk, hv = hline.split(b":", 1)
+                        if hk.strip().lower() == b"content-length":
+                            cl = int(hv.strip())
+                            break
+                if cl is None:
+                    nxt = buf.find(marker, sep + 4)
+                    if nxt == -1:
+                        break
+                    frame = bytes(buf[sep + 4:nxt]).rstrip(b"\r\n")
+                    del buf[:nxt]
+                else:
+                    need = sep + 4 + cl
+                    if len(buf) < need:
+                        break
+                    frame = bytes(buf[sep + 4:need])
+                    del buf[:need]
+                if frame.startswith(b"\xff\xd8") and frame.endswith(b"\xff\xd9"):
+                    out_frames.append(frame)
+    except Exception:
+        ready_ev.set()
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def test_camera_relay_e2e(mod):
+    stats = {"active": 0, "max_concurrent": 0, "connects": 0, "frames_c1": 0}
+    stats_lock = threading.Lock()
+    srv_stop = threading.Event()
+
+    class SingleSlotMJPEGHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            with stats_lock:
+                if stats["active"] >= 1:
+                    return
+                stats["active"] += 1
+                stats["max_concurrent"] = max(stats["max_concurrent"], stats["active"])
+                stats["connects"] += 1
+                conn_id = stats["connects"]
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=boundarydonotcross")
+                self.end_headers()
+                idx = 0
+                while not srv_stop.is_set():
+                    idx += 1
+                    payload = b"\xff\xd8\xff\xe0MOCKJPEG-" + f"{conn_id}-{idx}".encode("ascii") + b"\xff\xd9"
+                    part = (
+                        b"--boundarydonotcross\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+                        + payload
+                        + b"\r\n"
+                    )
+                    self.wfile.write(part)
+                    self.wfile.flush()
+                    if conn_id == 1:
+                        with stats_lock:
+                            stats["frames_c1"] += 1
+                            should_drop = stats["frames_c1"] >= 6
+                        if should_drop:
+                            break
+                    time.sleep(0.03)
+            except Exception:
+                pass
+            finally:
+                with stats_lock:
+                    stats["active"] -= 1
+
+        def log_message(self, fmt, *args):
+            pass
+
+    cam_srv = mod._ReusableThreadingHTTPServer(("127.0.0.1", 0), SingleSlotMJPEGHandler)
+    cam_port = cam_srv.server_address[1]
+    threading.Thread(target=cam_srv.serve_forever, daemon=True).start()
+
+    class MockCamPrinter(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(ln)
+            if self.path == "/detail":
+                resp = {
+                    "code": 0,
+                    "message": "Success",
+                    "detail": {
+                        "name": "AD5X-SIM",
+                        "status": "printing",
+                        "rightTemp": 250.0,
+                        "platTemp": 80.0,
+                        "cameraStreamUrl": f"http://127.0.0.1:{cam_port}/?action=stream",
+                    },
+                }
+            else:
+                resp = {"code": 0, "message": "Success"}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    prn_srv = mod._ReusableThreadingHTTPServer(("127.0.0.1", 0), MockCamPrinter)
+    prn_port = prn_srv.server_address[1]
+    threading.Thread(target=prn_srv.serve_forever, daemon=True).start()
+
+    state = mod.AD5XBridgeState(
+        {"ip": "127.0.0.1", "http_port": prn_port, "serial": "SNSIM000", "check_code": "12345678"},
+        camera_idle_grace_sec=0.20,
+        camera_reconnect_sec=0.05,
+    )
+    bridge = mod.create_bridge_server(state, "127.0.0.1", 0)
+    bport = bridge.server_address[1]
+    threading.Thread(target=bridge.serve_forever, daemon=True).start()
+
+    stops = [threading.Event() for _ in range(3)]
+    frames = [[], [], []]
+    hdrs = [{}, {}, {}]
+    readies = [threading.Event() for _ in range(3)]
+    threads = []
+
+    try:
+        det = json.loads(_http_call(bport, "POST", "/api/detail", {})[1])
+        assert det["ok"] is True and det["detail"]["cameraRelayUrl"] == "/api/camera/stream"
+
+        for i in range(3):
+            t = threading.Thread(
+                target=_read_stream_jpegs,
+                args=("127.0.0.1", bport, f"/api/camera/stream?s={i}", stops[i], frames[i], readies[i], hdrs[i]),
+                daemon=True,
+            )
+            threads.append(t)
+            t.start()
+        for r in readies:
+            assert r.wait(timeout=3.0)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if all(len(fl) >= 3 for fl in frames) and stats["connects"] >= 2:
+                break
+            time.sleep(0.04)
+
+        for i in range(3):
+            assert hdrs[i].get("status") == 200
+            assert "multipart/x-mixed-replace" in hdrs[i].get("ctype", "")
+            assert len(frames[i]) >= 3
+
+        assert stats["max_concurrent"] == 1
+        assert stats["connects"] >= 2
+
+        st_res = json.loads(_http_call(bport, "GET", "/api/camera/status")[1])["camera"]
+        assert st_res["clients"] == 3 and st_res["connected"] is True and st_res["frames_total"] >= 3
+
+        conn = http.client.HTTPConnection("127.0.0.1", bport, timeout=3.0)
+        conn.request("GET", "/api/camera/snapshot")
+        sresp = conn.getresponse()
+        sbody = sresp.read()
+        sctype = sresp.getheader("Content-Type", "")
+        conn.close()
+        assert sresp.status == 200 and sctype == "image/jpeg"
+        assert sbody.startswith(b"\xff\xd8") and sbody.endswith(b"\xff\xd9")
+        assert stats["max_concurrent"] == 1
+
+        for ev in stops:
+            ev.set()
+        for t in threads:
+            t.join(timeout=2.0)
+
+        d3 = time.monotonic() + 2.0
+        while time.monotonic() < d3 and stats["active"] > 0:
+            time.sleep(0.05)
+        assert stats["active"] == 0
+
+        r_off = json.loads(_http_call(bport, "POST", "/api/control", {"action": "stream", "on": False})[1])
+        assert r_off["ok"] is True
+        assert json.loads(_http_call(bport, "GET", "/api/camera/status")[1])["camera"]["stopped"] is True
+        print(f"[PASS] 4. Camera Relay E2E: 3 concurrent viewers, max_upstream={stats['max_concurrent']}, reconnects={stats['connects']}, snapshot JPEG OK, idle release OK")
+    finally:
+        for ev in stops:
+            ev.set()
+        srv_stop.set()
+        state.camera.shutdown()
+        state.dryer.shutdown()
+        bridge.shutdown()
+        bridge.server_close()
+        cam_srv.shutdown()
+        cam_srv.server_close()
+        prn_srv.shutdown()
+        prn_srv.server_close()
+
+
 def main():
     caps, reqs = install_mock_orca()
     spec = importlib.util.spec_from_file_location("ad5x_lan_bridge", PLUGIN_PATH)
@@ -284,6 +590,8 @@ def main():
     spec.loader.exec_module(mod)
     test_unconfigured_and_loopback_safety(mod, caps[0], reqs)
     test_mock_bridge_e2e(mod)
+    test_bed_dryer_e2e(mod)
+    test_camera_relay_e2e(mod)
 
 
 if __name__ == "__main__":
